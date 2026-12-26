@@ -14,11 +14,15 @@ jobs:
       - uses: actions/checkout@v4.2.2
         with:
           fetch-depth: 1
-          token: ${{ secrets.GITHUB_TOKEN }}
-          
+
+      - name: 备份原有合并文件
+        run: |
+          cp "${MERGED_M3U}" "${MERGED_M3U}.bak" 2>/dev/null || true
+          echo "✅ 已备份原文件为 ${MERGED_M3U}.bak"
+
       - name: 下载并合并所有M3U
         run: |
-          set +e
+          set -euo pipefail
           M3U_URLS=(
             "https://sub.ottiptv.cc/huyayqk.m3u"
             "https://sub.ottiptv.cc/douyuyqk.m3u"
@@ -27,58 +31,79 @@ jobs:
           )
           download() {
             local url=$1 out=$2 tmp=${out}.tmp attempt=1
-            rm -f $tmp 2>/dev/null
+            rm -f "$tmp" 2>/dev/null
             while [ $attempt -le $RETRY ]; do
-              if wget -q --timeout=$TIMEOUT "$url" -O $tmp 2>/dev/null && [ -s $tmp ]; then
-                mv $tmp $out 2>/dev/null
-                echo "✅ 下载成功：$out"
-                return 0
+              echo "🔍尝试第${attempt}次下载 $url → $out"
+              if wget --timeout=$TIMEOUT "$url" -O "$tmp"; then
+                if [ -s "$tmp" ]; then
+                  mv "$tmp" "$out"
+                  echo "✅ 下载成功：$out"
+                  return 0
+                fi
               fi
-              sleep $attempt && attempt=$((attempt+1))
+              sleep $attempt
+              attempt=$((attempt+1))
             done
-            rm -f $tmp 2>/dev/null && echo "⚠️ 下载失败：$out，保留旧文件"
+            rm -f "$tmp" 2>/dev/null
+            echo "❌ 下载失败：$out"
+            return 1
           }
-          find . -maxdepth 1 -name "*.m3u" -delete 2>/dev/null
-          echo "🗑️  前置清理完成：删除当前目录所有旧的M3U文件"
+
+          # 只删除下载临时文件，不再删除旧的merged_m3u备份
+          rm -f huyayqk.m3u douyuyqk.m3u bililive.m3u yylunbo.m3u *.tmp 2>/dev/null
           echo "📥 开始下载M3U源文件"
+
+          fail_cnt=0
           for url in "${M3U_URLS[@]}"; do
             fn=$(basename "$url" | cut -d'?' -f1 | cut -d'&' -f1)
-            download "$url" "$fn"
-          done
-          if [ -s "yylunbo.m3u" ]; then
-            sed -i 's#https://sub.ottiptv.cc#https://yylunbo.ottiptv.cc#g' yylunbo.m3u
-            echo "🔧 YY轮播域名替换完成：sub → yylunbo"
-          fi
-          echo "🔗 开始合并为 ${MERGED_M3U}"
-          echo "#EXTM3U" > "${MERGED_M3U}" 2>/dev/null
-          tmp=$(mktemp)
-          touch "$tmp"
-          for f in *.m3u; do 
-            if [ -s "$f" ]; then 
-              sed '1d' "$f" | grep -v '^$' >> "$tmp" 2>/dev/null
+            if ! download "$url" "$fn"; then
+              fail_cnt=$((fail_cnt+1))
             fi
           done
-          [ -s "$tmp" ] && awk 'NR%2==1{line=$0;next} !seen[$0]++{print line"\n"$0}' "$tmp" >> "${MERGED_M3U}" 2>/dev/null
-          rm -f "$tmp" 2>/dev/null
-          find . -maxdepth 1 -name "*.m3u" ! -name "${MERGED_M3U}" -delete 2>/dev/null
-          echo "🗑️  已删除源M3U文件，仅保留 ${MERGED_M3U}"
-          
-      - name: 暂存文件
-        run: git add "${{ env.MERGED_M3U }}"
-        continue-on-error: true
-        
-      - name: 拉取最新代码并提交推送
+          echo "📊 本次源下载失败数量: $fail_cnt"
+
+          # YY轮播域名替换
+          if [ -s "yylunbo.m3u" ]; then
+            sed -i 's#https://sub.ottiptv.cc#https://yylunbo.ottiptv.cc#g' yylunbo.m3u
+            echo "🔧 YY轮播域名替换完成"
+          fi
+
+          echo "🔗 开始合并生成 ${MERGED_M3U}"
+          echo "#EXTM3U" > "${MERGED_M3U}.new"
+          tmp=$(mktemp)
+          touch "$tmp"
+
+          for f in *.m3u; do
+            if [[ "$f" == "${MERGED_M3U}.bak" ]];then continue;fi
+            if [ -s "$f" ]; then
+              sed '1d' "$f" | grep -v '^$' >> "$tmp"
+            fi
+          done
+
+          # 两行组去重
+          [ -s "$tmp" ] && awk 'NR%2==1{line=$0;next} !seen[$0]++{print line"\n"$0}' "$tmp" >> "${MERGED_M3U}.new"
+          rm -f "$tmp"
+
+          # 校验新文件，异常则回滚备份
+          file_size=$(stat -c%s "${MERGED_M3U}.new")
+          if [[ $file_size -le 10 ]];then
+            echo "⚠️新生成文件过小，使用备份回滚"
+            cp "${MERGED_M3U}.bak" "${MERGED_M3U}.new" 2>/dev/null || true
+          fi
+
+          mv "${MERGED_M3U}.new" "${MERGED_M3U}"
+          rm -f huyayqk.m3u douyuyqk.m3u bililive.m3u yylunbo.m3u
+          echo "✅合并完成，输出文件:${MERGED_M3U}"
+
+      - name: 提交更新
         run: |
           git config --local user.name "github-actions[bot]"
           git config --local user.email "github-actions[bot]@users.noreply.github.com"
-          
+          git add "${{ env.MERGED_M3U }}"
           if git diff --cached --name-only | grep -q .; then
-            git fetch origin main
             git commit -m "Live Platforms: $(TZ='Asia/Shanghai' date +'%Y-%m-%d %H:%M') (CST)"
-            git push origin HEAD:$GITHUB_REF_NAME --force
-            echo "✅ 拉取最新代码并强制推送完成"
+            git push origin "${GITHUB_REF_NAME}"
+            echo "✅提交推送完成"
           else
-            echo "ℹ️ 无文件变更，跳过提交和推送"
+            echo "ℹ️无变更跳过提交"
           fi
-        env:
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
